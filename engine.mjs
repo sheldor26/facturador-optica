@@ -261,10 +261,38 @@ export async function consultarPadron(input) {
     const cands = candidatosCuit(digits);
     const res = await Promise.allSettled(cands.map((c) => consultarPadronCuit(c)));
     const personas = res.filter((r) => r.status === "fulfilled").map((r) => r.value);
-    if (!personas.length) throw new Error("No se encontró el contribuyente en el padrón de ARCA.");
+    if (!personas.length) {
+      // Si fue la red, decirlo: "no se encontró" haría creer que el DNI está mal.
+      const corte = res.find((r) => r.status === "rejected" && r.reason?.sinConexion);
+      if (corte) throw corte.reason;
+      throw new Error("No se encontró el contribuyente en el padrón de ARCA.");
+    }
     return { personas };
   }
   throw new Error("Ingresá un CUIT (11 dígitos) o un DNI (7-8 dígitos).");
+}
+
+const SIN_CONEXION_PADRON = "No se pudo conectar con el padrón de ARCA. Probá de nuevo en unos segundos.";
+
+/*
+ * El servidor del padrón de ARCA a veces no contesta la conexión (medido el 30/11/2026: un
+ * intento colgado 10 s y los dos siguientes en menos de 1 s). Es una consulta de solo
+ * lectura, así que se reintenta sin riesgo, cortando antes que el límite de 10 s de Node.
+ */
+async function pedirAlPadron(soap) {
+  for (let intento = 1; ; intento++) {
+    try {
+      const resp = await fetch(PADRON_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "text/xml; charset=utf-8", SOAPAction: "" },
+        body: soap,
+        signal: AbortSignal.timeout(intento < 3 ? 4000 : 9000),
+      });
+      return await resp.text();
+    } catch (e) {
+      if (intento >= 3) throw Object.assign(new Error(SIN_CONEXION_PADRON, { cause: e }), { sinConexion: true });
+    }
+  }
 }
 
 async function consultarPadronCuit(cuit) {
@@ -275,12 +303,7 @@ async function consultarPadronCuit(cuit) {
 <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:a5="http://a5.soap.ws.server.puc.sr/">
 <soapenv:Body><a5:getPersona_v2><token>${auth.token}</token><sign>${auth.sign}</sign><cuitRepresentada>${cuitRep}</cuitRepresentada><idPersona>${cuit}</idPersona></a5:getPersona_v2></soapenv:Body></soapenv:Envelope>`;
 
-  const resp = await fetch(PADRON_ENDPOINT, {
-    method: "POST",
-    headers: { "Content-Type": "text/xml; charset=utf-8", SOAPAction: "" },
-    body: soap,
-  });
-  const xml = await resp.text();
+  const xml = await pedirAlPadron(soap);
   const fault = xml.match(/<faultstring>([^<]*)<\/faultstring>/)?.[1];
   if (fault) throw new Error("Padrón ARCA: " + fault);
 
@@ -717,18 +740,13 @@ export async function emitir({ receptorCond: condPedida, docNro, nombre, domicil
   }
 
   /*
-   * CONSUMIDOR FINAL (id 5) YA NO ES VÁLIDO EN FACTURA B.
-   *
-   * Confirmado contra la tabla en vivo de ARCA (FEParamGetCondicionIvaReceptor) el
-   * 07/09/2026: hoy el id 5 (Consumidor Final) tiene Cmp_Clase "C/49" — nada de "B". Es la
-   * misma clase de cambio que ya había roto Monotributo en Factura B (ver el fix de más
-   * arriba, v1.0.23): ARCA movió otro código de lugar. El campo sigue siendo OPCIONAL hasta
-   * el 30/11/2026 (evento FEParamGetCondicionIvaReceptor, Code 39) — así que en vez de
-   * perseguir cuál id es válido hoy para "Consumidor Final" en B, directamente se omite el
-   * campo para ese caso. Antes de que existiera este campo, esto es lo que se mandaba
-   * siempre, y no hay ninguna Factura B que quede inválida por no mandarlo todavía.
+   * LA CONDICIÓN FRENTE AL IVA SE INFORMA SIEMPRE. Desde el 01/12/2026 ARCA rechaza el
+   * comprobante que no la lleve (RG 5616, evento 39 del WSFE). En Factura B el Consumidor
+   * Final es el id 5: la tabla hay que pedirla filtrada por clase
+   * (FEParamGetCondicionIvaReceptor con ClaseCmp="B"); sin filtro muestra "5 → C/49" y
+   * engaña (eso llevó a sacar el campo en la v1.0.31, que estaba mal).
    */
-  const condReceptorId = esCF ? null : map.cond;
+  const condReceptorId = esCF ? CondicionIva.CONSUMIDOR_FINAL : map.cond;
   const now = new Date();
   const fecha = Arca.formatDate(now); // YYYYMMDD
 
@@ -746,7 +764,7 @@ export async function emitir({ receptorCond: condPedida, docNro, nombre, domicil
     ImpIVA: impIVA,
     MonId: Moneda.PESOS,
     MonCotiz: 1,
-    ...(condReceptorId != null ? { CondicionIVAReceptorId: condReceptorId } : {}),
+    CondicionIVAReceptorId: condReceptorId,
     Iva: [{ Id: IvaTipo.IVA_21, BaseImp: impNeto, Importe: impIVA }],
   };
   const result = await autorizar({
@@ -826,9 +844,7 @@ export async function emitirNota({ clase, facturaId }) {
   const origCbteTipo = tipo === "A" ? CbteTipo.FACTURA_A : CbteTipo.FACTURA_B;
   const map = COND_MAP[orig.receptor?.condicion] || COND_MAP["Consumidor Final"];
   // Responsable Monotributo se nota como Consumidor Final — ver el comentario largo en
-  // emitir(). Y Consumidor Final (el id, no importa si llegó así de origen o por este
-  // downgrade) hoy tampoco es válido en Factura B: se omite el campo en vez de mandar un id
-  // que ARCA va a rechazar.
+  // emitir(). La condición se informa siempre (obligatoria desde el 01/12/2026).
   const esMonotributoComoCF = orig.receptor?.condicion === "Responsable Monotributo";
   const esCF = map.cond === CondicionIva.CONSUMIDOR_FINAL || esMonotributoComoCF;
 
@@ -853,7 +869,7 @@ export async function emitirNota({ clase, facturaId }) {
 
   const opts = {
     ptoVta: orig.ptoVta, docTipo, docNro: docNroNum,
-    condicionIva: esCF ? null : map.cond,
+    condicionIva: esCF ? CondicionIva.CONSUMIDOR_FINAL : map.cond,
     items: lineItems,
     comprobanteOriginal: { tipo: origCbteTipo, ptoVta: orig.ptoVta, nro: orig.numero, fecha: orig.fecha },
   };
