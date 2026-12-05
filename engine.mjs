@@ -324,6 +324,9 @@ async function consultarPadronCuit(cuit) {
 }
 
 const round2 = (n) => Math.round(n * 100) / 100;
+// La tolerancia crece con el número: la máquina guarda 133516.05 con un error mínimo que
+// al multiplicar por 100 ya supera cualquier tolerancia fija chica, y rechazaba importes válidos.
+const tieneDosDecimales = (n) => Math.abs(n * 100 - Math.round(n * 100)) <= Math.abs(n) * 100 * Number.EPSILON * 8 + 1e-9;
 const RATE = 0.21; // IVA 21% (única alícuota por ahora)
 
 // Condición IVA del receptor -> código ARCA + si corresponde Factura A
@@ -538,7 +541,6 @@ async function autorizar({ ptoVta, cbteTipo, esperado, pedirCae, rescatar }) {
 function revisarItems(items) {
   if (!Array.isArray(items) || !items.length) throw new Error("El comprobante no tiene renglones.");
 
-  const dosDecimales = (n) => Math.abs(n * 100 - Math.round(n * 100)) < 1e-9;
   const donde = (i, it) => `Renglón ${i + 1}${it.desc ? ` ("${String(it.desc).slice(0, 40)}")` : ""}`;
 
   let conImporte = 0;
@@ -548,12 +550,12 @@ function revisarItems(items) {
     const cant = Number(it.cantidad);
     if (!Number.isFinite(cant)) throw new Error(`${donde(i, it)}: la cantidad no es un número (${it.cantidad}).`);
     if (cant <= 0) throw new Error(`${donde(i, it)}: la cantidad tiene que ser mayor que cero (${it.cantidad}).`);
-    if (!dosDecimales(cant)) throw new Error(`${donde(i, it)}: la cantidad no puede tener más de dos decimales (${it.cantidad}).`);
+    if (!tieneDosDecimales(cant)) throw new Error(`${donde(i, it)}: la cantidad no puede tener más de dos decimales (${it.cantidad}).`);
 
     const precio = Number(it.precioUnit);
     if (!Number.isFinite(precio)) throw new Error(`${donde(i, it)}: el precio no es un número (${it.precioUnit}).`);
     if (precio <= 0) throw new Error(`${donde(i, it)}: el precio tiene que ser mayor que cero (${it.precioUnit}).`);
-    if (!dosDecimales(precio)) throw new Error(`${donde(i, it)}: el precio no puede tener más de dos decimales (${it.precioUnit}).`);
+    if (!tieneDosDecimales(precio)) throw new Error(`${donde(i, it)}: el precio no puede tener más de dos decimales (${it.precioUnit}).`);
 
     const desc = it.descPct === undefined || it.descPct === null || it.descPct === "" ? 0 : Number(it.descPct);
     if (!Number.isFinite(desc)) throw new Error(`${donde(i, it)}: el descuento no es un número (${it.descPct}).`);
@@ -1591,7 +1593,7 @@ function lineasDePedido(order, items) {
       const cantidad = it.quantity || 1;
       const totalLinea = (it.line_total_cents || 0) / 100;
       const unitario = totalLinea / cantidad;
-      const divideJusto = Math.abs(unitario * 100 - Math.round(unitario * 100)) < 1e-9;
+      const divideJusto = tieneDosDecimales(unitario);
       return divideJusto
         ? { desc: nombre, cantidad, precioUnit: unitario, unidad: "Unidades" }
         : { desc: `${nombre} x${cantidad}`, cantidad: 1, precioUnit: totalLinea, unidad: "Unidades" };
